@@ -1,4 +1,8 @@
-import { BadRequestException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import {
   ActivityType,
   ContentKind,
@@ -6,11 +10,191 @@ import {
   ModuleStatus,
   Prisma,
   RecoveryStage,
+  Role,
   SubmissionStatus,
 } from '@prisma/client';
 import { GradingService } from './grading.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { gradeSubmissionSchema } from './dto/grading.dto';
+
+describe('GradingService.gradeSubmission (notas después del cierre)', () => {
+  function build(initialSubmission: Record<string, unknown> | null = null) {
+    const content = {
+      kind: ContentKind.ACTIVITY,
+      title: 'Actividad cerrada',
+      maxScore: new Prisma.Decimal(100),
+      recoveryStage: null as RecoveryStage | null,
+      moduleId: 'module',
+      module: { name: 'Módulo', courseId: 'course' },
+    };
+    // Simula el estado persistido para comprobar alta, corrección y recálculo
+    // real sin reemplazar recomputeModuleGrade con un spy.
+    let submission = initialSubmission;
+    const prisma = {
+      moduleContent: { findUnique: jest.fn().mockResolvedValue(content) },
+      moduleTeacher: { findUnique: jest.fn().mockResolvedValue({ id: 'rel' }) },
+      user: {
+        findUnique: jest.fn().mockResolvedValue({ role: Role.PROFESSOR }),
+      },
+      enrollment: { findUnique: jest.fn().mockResolvedValue({ id: 'enroll' }) },
+      courseModule: {
+        findUnique: jest.fn().mockResolvedValue({
+          status: ModuleStatus.FINISHED,
+          course: { passingScore: new Prisma.Decimal(71) },
+          contents: [
+            { id: 'activity', maxScore: 100, weight: 80, recoveryStage: null },
+            { id: 'ungraded', maxScore: 100, weight: 20, recoveryStage: null },
+          ],
+        }),
+      },
+      submission: {
+        upsert: jest
+          .fn()
+          .mockImplementation(
+            (args: {
+              create: Record<string, unknown>;
+              update: Record<string, unknown>;
+            }) => {
+              submission = submission
+                ? { ...submission, ...args.update }
+                : { ...args.create };
+              return Promise.resolve(submission);
+            },
+          ),
+        findMany: jest
+          .fn()
+          .mockImplementation(() =>
+            Promise.resolve(submission ? [submission] : []),
+          ),
+      },
+      moduleGrade: { upsert: jest.fn().mockResolvedValue({}) },
+    };
+    const notifications = { createMany: jest.fn().mockResolvedValue([]) };
+    const service = new GradingService(
+      prisma as unknown as PrismaService,
+      notifications as unknown as NotificationsService,
+    );
+    return {
+      service,
+      prisma,
+      notifications,
+      content,
+      submission: () => submission,
+    };
+  }
+
+  it('crea una nota sin entrega y permite corregirla en un módulo concluido', async () => {
+    const { service, prisma, submission } = build();
+    await service.gradeSubmission('teacher', 'activity', 'student', {
+      score: 60,
+    });
+    expect(submission()).toMatchObject({
+      contentId: 'activity',
+      studentId: 'student',
+      score: new Prisma.Decimal(60),
+      status: SubmissionStatus.GRADED,
+      gradedById: 'teacher',
+      gradedAt: expect.any(Date) as Date,
+    });
+    expect(submission()).not.toHaveProperty('submittedAt');
+    expect(prisma.moduleGrade.upsert).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        update: expect.objectContaining({
+          finalScore: new Prisma.Decimal(48),
+          status: ModuleGradeStatus.FAILED,
+        }) as unknown,
+      }),
+    );
+
+    await service.gradeSubmission('teacher', 'activity', 'student', {
+      score: 95,
+    });
+    expect(prisma.moduleGrade.upsert).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        update: expect.objectContaining({
+          finalScore: new Prisma.Decimal(76),
+          status: ModuleGradeStatus.PASSED,
+        }) as unknown,
+      }),
+    );
+  });
+
+  it('conserva la retroalimentación cuando la libreta solo cambia el puntaje', async () => {
+    const delivery = {
+      contentId: 'activity',
+      text: 'Entrega original',
+      fileUrl: '/files/submissions/tarea.pdf',
+      submittedAt: new Date('2026-01-01T12:00:00Z'),
+    };
+    const { service, submission } = build(delivery);
+    await service.gradeSubmission('teacher', 'activity', 'student', {
+      score: 70,
+      feedback: 'Trabajo presencial',
+    });
+    await service.gradeSubmission('teacher', 'activity', 'student', {
+      score: 80,
+    });
+    expect(submission()?.feedback).toBe('Trabajo presencial');
+    expect(submission()).toMatchObject(delivery);
+    await service.gradeSubmission('teacher', 'activity', 'student', {
+      score: 80,
+      feedback: '',
+    });
+    expect(submission()?.feedback).toBeNull();
+  });
+
+  it('permite al ADMIN calificar sin estar asignado al módulo, incluido cero', async () => {
+    const { service, prisma, submission } = build();
+    prisma.moduleTeacher.findUnique.mockResolvedValue(null);
+    prisma.user.findUnique.mockResolvedValue({ role: Role.ADMIN });
+    await service.gradeSubmission('admin', 'activity', 'student', { score: 0 });
+    expect(submission()?.score).toEqual(new Prisma.Decimal(0));
+  });
+
+  it.each([Role.PROFESSOR, Role.STUDENT])(
+    'rechaza al usuario %s sin docencia asignada',
+    async (role) => {
+      const { service, prisma } = build();
+      prisma.moduleTeacher.findUnique.mockResolvedValue(null);
+      prisma.user.findUnique.mockResolvedValue({ role });
+      await expect(
+        service.gradeSubmission('other', 'activity', 'student', { score: 80 }),
+      ).rejects.toThrow(NotFoundException);
+      expect(prisma.submission.upsert).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rechaza estudiantes no inscritos y puntajes sobre el máximo', async () => {
+    const { service, prisma } = build();
+    await expect(
+      service.gradeSubmission('teacher', 'activity', 'student', { score: 101 }),
+    ).rejects.toThrow('La nota no puede superar 100');
+    prisma.enrollment.findUnique.mockResolvedValue(null);
+    await expect(
+      service.gradeSubmission('teacher', 'activity', 'student', { score: 80 }),
+    ).rejects.toThrow('El estudiante no está inscrito');
+    expect(prisma.submission.upsert).not.toHaveBeenCalled();
+  });
+
+  it.each([RecoveryStage.RECUPERATORIO, RecoveryStage.SEGUNDA_INSTANCIA])(
+    'no abre la calificación directa de %s en módulos concluidos',
+    async (stage) => {
+      const { service, prisma, content } = build();
+      content.recoveryStage = stage;
+      await expect(
+        service.gradeSubmission('teacher', 'activity', 'student', {
+          score: 80,
+        }),
+      ).rejects.toThrow(ForbiddenException);
+      expect(prisma.submission.upsert).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([-1, NaN, Infinity])('el DTO rechaza el puntaje %s', (score) => {
+    expect(gradeSubmissionSchema.safeParse({ score }).success).toBe(false);
+  });
+});
 
 /**
  * Regla institucional del recuperatorio / segunda instancia:
@@ -240,6 +424,7 @@ describe('GradingService.removeAssignmentGrade', () => {
   function buildRemoveGrade(opts?: {
     activityType?: ActivityType;
     dueDate?: Date | null;
+    moduleStatus?: ModuleStatus;
   }) {
     const update = jest.fn().mockResolvedValue({});
     const prisma = {
@@ -253,9 +438,9 @@ describe('GradingService.removeAssignmentGrade', () => {
       },
       moduleTeacher: { findUnique: jest.fn().mockResolvedValue({ id: 'rel' }) },
       courseModule: {
-        findUnique: jest
-          .fn()
-          .mockResolvedValue({ status: ModuleStatus.ACTIVE }),
+        findUnique: jest.fn().mockResolvedValue({
+          status: opts?.moduleStatus ?? ModuleStatus.ACTIVE,
+        }),
       },
       submission: {
         findUnique: jest.fn().mockResolvedValue({
@@ -305,6 +490,16 @@ describe('GradingService.removeAssignmentGrade', () => {
     expect(update).not.toHaveBeenCalled();
   });
 
+  it('sigue bloqueando quitar una nota en un módulo concluido', async () => {
+    const { service, update } = buildRemoveGrade({
+      moduleStatus: ModuleStatus.FINISHED,
+    });
+    await expect(
+      service.removeAssignmentGrade('teacher', 'activity', 'student'),
+    ).rejects.toThrow(ForbiddenException);
+    expect(update).not.toHaveBeenCalled();
+  });
+
   it('rechaza quitar la nota de otros tipos de actividad', async () => {
     const { service, update } = buildRemoveGrade({
       activityType: ActivityType.PROJECT,
@@ -320,37 +515,44 @@ describe('GradingService.removeAssignmentGrade', () => {
 });
 
 describe('GradingService.submitActivity (edición de Tarea)', () => {
-  it('rechaza reemplazar una entrega existente después del plazo', async () => {
-    const upsert = jest.fn();
-    const prisma = {
-      moduleContent: {
-        findUnique: jest.fn().mockResolvedValue({
-          kind: ContentKind.ACTIVITY,
-          activityType: ActivityType.ASSIGNMENT,
-          isPublished: true,
-          dueDate: new Date(Date.now() - 60_000),
-          module: {
-            courseId: 'course',
-            status: ModuleStatus.ACTIVE,
-            course: { status: 'ACTIVE' },
-          },
-        }),
-      },
-      enrollment: { findUnique: jest.fn().mockResolvedValue({ id: 'enroll' }) },
-      submission: {
-        findUnique: jest
-          .fn()
-          .mockResolvedValue({ status: SubmissionStatus.SUBMITTED }),
-        upsert,
-      },
-    } as unknown as PrismaService;
-    const service = new GradingService(prisma, {} as NotificationsService);
+  it.each([ModuleStatus.ACTIVE, ModuleStatus.FINISHED])(
+    'rechaza reemplazar una entrega después del plazo en módulo %s',
+    async (moduleStatus) => {
+      const upsert = jest.fn();
+      const prisma = {
+        moduleContent: {
+          findUnique: jest.fn().mockResolvedValue({
+            kind: ContentKind.ACTIVITY,
+            activityType: ActivityType.ASSIGNMENT,
+            isPublished: true,
+            dueDate: new Date(Date.now() - 60_000),
+            module: {
+              courseId: 'course',
+              status: moduleStatus,
+              course: { status: 'ACTIVE' },
+            },
+          }),
+        },
+        enrollment: {
+          findUnique: jest.fn().mockResolvedValue({ id: 'enroll' }),
+        },
+        submission: {
+          findUnique: jest
+            .fn()
+            .mockResolvedValue({ status: SubmissionStatus.SUBMITTED }),
+          upsert,
+        },
+      } as unknown as PrismaService;
+      const service = new GradingService(prisma, {} as NotificationsService);
 
-    await expect(
-      service.submitActivity('student', 'activity', { content: 'Cambio' }),
-    ).rejects.toThrow(
-      'El plazo de entrega finalizó; ya no puedes modificar tu entrega',
-    );
-    expect(upsert).not.toHaveBeenCalled();
-  });
+      await expect(
+        service.submitActivity('student', 'activity', { content: 'Cambio' }),
+      ).rejects.toThrow(
+        moduleStatus === ModuleStatus.FINISHED
+          ? 'El módulo está concluido; no se pueden realizar cambios.'
+          : 'El plazo de entrega finalizó; ya no puedes modificar tu entrega',
+      );
+      expect(upsert).not.toHaveBeenCalled();
+    },
+  );
 });

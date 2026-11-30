@@ -53,7 +53,7 @@ export function ModuleWorkspace({
   contents: TeacherContent[];
   schedule: ClassSession[];
   gradebook: ModuleGradebook | null;
-  /** Módulo concluido (FINISHED): todo en solo lectura. */
+  /** Módulo concluido: solo lectura salvo notas regulares y recuperación. */
   readOnly?: boolean;
   /** El ADMIN además puede habilitar la segunda instancia del recuperatorio. */
   isAdmin?: boolean;

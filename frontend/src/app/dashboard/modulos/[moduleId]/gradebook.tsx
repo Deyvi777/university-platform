@@ -131,7 +131,7 @@ export function Gradebook({
 }: {
   moduleId: string;
   gradebook: ModuleGradebook | null;
-  /** Módulo concluido: la libreta queda en solo lectura. */
+  /** Módulo concluido: bloquea estructura/observaciones, permite corregir notas. */
   readOnly?: boolean;
 }) {
   const [addOpen, setAddOpen] = useState(false);
@@ -241,8 +241,12 @@ export function Gradebook({
           </h2>
           <p className="text-xs text-muted-foreground">
             {readOnly
-              ? "Módulo concluido: las calificaciones son solo de lectura."
-              : "Notas por actividad, nota del módulo (calculada) y tu observación. Puedes agregar actividades y calificarlas a mano aquí."}
+              ? "Módulo concluido: puedes agregar o corregir notas de actividades regulares, incluso sin entrega digital."
+              : "Puedes agregar o corregir notas, incluso de actividades cerradas o realizadas presencialmente sin entrega digital."}
+          </p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Escribe la nota y pulsa Enter o sal de la celda para guardarla. La nota
+            del módulo se recalcula automáticamente.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -498,14 +502,15 @@ function StudentRow({
             {row.student.email}
           </span>
         </th>
-        {activities.map((a, i) => {
-          const cell = row.grades[i];
-          return a.isOffline && !readOnly ? (
+        {activities.map((a) => {
+          const cell = row.grades.find((g) => g.activityId === a.id);
+          return !a.recoveryStage ? (
             <td key={a.id} className="px-2 py-2 text-center">
               <ScoreCell
                 moduleId={moduleId}
                 activityId={a.id}
                 studentId={row.student.id}
+                label={`Nota de ${fullName} en ${a.title}, sobre ${a.maxScore}`}
                 maxScore={a.maxScore}
                 score={cell?.score ?? null}
               />
@@ -598,29 +603,41 @@ function StudentRow({
   );
 }
 
-/** Celda editable de puntaje para una actividad presencial. Guarda al salir. */
+/** Nota regular, con o sin entrega digital y aun tras el cierre. Guarda al salir. */
 function ScoreCell({
   moduleId,
   activityId,
   studentId,
+  label,
   maxScore,
   score,
 }: {
   moduleId: string;
   activityId: string;
   studentId: string;
+  label: string;
   maxScore: number;
   score: number | null;
 }) {
   const router = useRouter();
   const [value, setValue] = useState(score !== null ? String(score) : "");
   const [pending, startTransition] = useTransition();
+  const [previousScore, setPreviousScore] = useState(score);
+
+  if (score !== previousScore) {
+    setPreviousScore(score);
+    setValue(score !== null ? String(score) : "");
+  }
 
   function commit() {
+    if (pending) return;
     const trimmed = value.trim();
-    if (trimmed === "") return; // vacío: no se guarda (no borra una nota previa)
+    if (trimmed === "") {
+      setValue(score !== null ? String(score) : "");
+      return; // Vaciar no borra una nota previa.
+    }
     const n = Number(trimmed);
-    if (Number.isNaN(n) || n < 0 || n > maxScore) {
+    if (!Number.isFinite(n) || n < 0 || n > maxScore) {
       toast.error(`La nota debe estar entre 0 y ${maxScore}`);
       setValue(score !== null ? String(score) : "");
       return;
@@ -634,6 +651,7 @@ function ScoreCell({
         n,
       );
       if (result.ok) {
+        toast.success("Nota guardada");
         router.refresh();
       } else {
         toast.error(result.error);
@@ -648,6 +666,7 @@ function ScoreCell({
         type="number"
         min={0}
         max={maxScore}
+        step="0.01"
         value={value}
         disabled={pending}
         onChange={(e) => setValue(e.target.value)}
@@ -655,7 +674,7 @@ function ScoreCell({
         onKeyDown={(e) => {
           if (e.key === "Enter") e.currentTarget.blur();
         }}
-        aria-label={`Nota sobre ${maxScore}`}
+        aria-label={label}
         placeholder="—"
         className="h-8 w-14 rounded-lg border bg-background text-center text-sm tabular-nums outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50"
       />

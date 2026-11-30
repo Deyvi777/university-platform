@@ -364,6 +364,7 @@ export class GradingService {
         kind: true,
         title: true,
         maxScore: true,
+        recoveryStage: true,
         moduleId: true,
         module: { select: { name: true, courseId: true } },
       },
@@ -372,7 +373,11 @@ export class GradingService {
       throw new NotFoundException('Actividad no encontrada');
     }
     await this.ensureTeaches(teacherId, content.moduleId);
-    await this.ensureModuleNotFinished(content.moduleId);
+    // Las notas regulares pueden completarse/corregirse tras el cierre, incluso
+    // sin entrega digital. Recuperación conserva su flujo de intentos.
+    if (content.recoveryStage) {
+      await this.ensureModuleNotFinished(content.moduleId);
+    }
 
     const enrolled = await this.prisma.enrollment.findUnique({
       where: {
@@ -391,7 +396,10 @@ export class GradingService {
     const data = {
       status: SubmissionStatus.GRADED,
       score: new Prisma.Decimal(dto.score),
-      feedback: dto.feedback?.trim() || null,
+      // La libreta solo envía score: no borrar una retroalimentación existente.
+      ...(dto.feedback !== undefined
+        ? { feedback: dto.feedback?.trim() || null }
+        : {}),
       gradedById: teacherId,
       gradedAt: new Date(),
     };
@@ -931,8 +939,8 @@ export class GradingService {
     throw new NotFoundException('Módulo no encontrado');
   }
 
-  // Un módulo CONCLUIDO queda en solo lectura: el docente no puede calificar
-  // ni editar observaciones.
+  // El cierre sigue bloqueando quitar notas y editar observaciones; registrar
+  // o corregir una nota regular es una excepción explícita en gradeSubmission.
   private async ensureModuleNotFinished(moduleId: string) {
     const module = await this.prisma.courseModule.findUnique({
       where: { id: moduleId },

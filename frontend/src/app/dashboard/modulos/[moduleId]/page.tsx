@@ -68,8 +68,9 @@ export default async function ModuleManagePage({
       {mod.status === "FINISHED" && (
         <p className="mt-4 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
           <Lock className="size-4 shrink-0" aria-hidden="true" />
-          Este módulo está concluido. Puedes consultar el contenido y las notas,
-          pero no realizar cambios.
+          Este módulo está concluido. Puedes agregar o corregir notas de
+          actividades regulares desde Calificaciones; el contenido y las entregas
+          permanecen cerrados.
         </p>
       )}
 

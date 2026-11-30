@@ -137,7 +137,7 @@ export async function setObservationAction(
 }
 
 /**
- * Califica directamente a un estudiante en una actividad (presencial): el
+ * Califica directamente a un estudiante en una actividad regular: el
  * docente carga el puntaje a mano desde la libreta. Reusa el endpoint de
  * calificación; recalcula la nota del módulo.
  */
@@ -147,11 +147,15 @@ export async function gradeStudentAction(
   studentId: string,
   score: number,
 ) {
-  return run(moduleId, () =>
-    mutateMe(
+  return run(moduleId, async () => {
+    await mutateMe(
       "PUT",
       `/me/activities/${activityId}/students/${studentId}/grade`,
       { score },
-    ),
-  );
+    );
+    revalidatePath(`/dashboard/actividades/${activityId}`);
+    revalidatePath(`/dashboard/aula/${moduleId}`);
+    revalidatePath("/dashboard/kardex");
+    revalidatePath(`/libreta-pdf/${moduleId}`);
+  });
 }
