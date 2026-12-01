@@ -516,6 +516,7 @@ export class ModuleContentService {
    * como completado. Autoriza por inscripción; si no, 404.
    */
   async getModuleForStudent(studentId: string, moduleId: string) {
+    await this.grading.completeFinishedGrades({ moduleId, studentId });
     const module = await this.prisma.courseModule.findUnique({
       where: { id: moduleId },
       select: {

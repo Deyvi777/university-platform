@@ -553,6 +553,48 @@ export class GradingService {
     );
   }
 
+  /** Completa notas ausentes de módulos ya concluidos sin crear entregas ficticias.
+   * También cubre módulos históricos e inscripciones posteriores al cierre.
+   * En el cierre explícito se recalculan todas las notas; en lecturas, solo vacías.
+   */
+  async completeFinishedGrades(
+    filter: { moduleId?: string; studentId?: string },
+    recalculateAll = false,
+  ) {
+    const modules = await this.prisma.courseModule.findMany({
+      where: {
+        id: filter.moduleId,
+        status: ModuleStatus.FINISHED,
+        course: { enrollments: { some: { studentId: filter.studentId } } },
+      },
+      select: {
+        id: true,
+        course: {
+          select: {
+            enrollments: {
+              where: { studentId: filter.studentId },
+              select: { studentId: true },
+            },
+          },
+        },
+        grades: {
+          where: { studentId: filter.studentId },
+          select: { studentId: true, finalScore: true },
+        },
+      },
+    });
+    for (const module of modules) {
+      const grades = new Map(
+        module.grades.map((g) => [g.studentId, g.finalScore]),
+      );
+      for (const { studentId } of module.course.enrollments) {
+        if (recalculateAll || grades.get(studentId) == null) {
+          await this.recomputeModuleGrade(studentId, module.id, null);
+        }
+      }
+    }
+  }
+
   // ── Recalcular la nota del módulo (ponderada por peso de actividades) ────────
 
   async recomputeModuleGrade(
@@ -589,7 +631,12 @@ export class GradingService {
     const totalWeight = weighted.reduce((s, a) => s + Number(a.weight ?? 0), 0);
     // Sin pesos no se puede ponderar (salvo que haya nota de recuperación,
     // que no depende de la ponderación).
-    if (totalWeight === 0 && recoveryScore === null) return;
+    if (
+      totalWeight === 0 &&
+      recoveryScore === null &&
+      module.status !== ModuleStatus.FINISHED
+    )
+      return;
 
     const subs = await this.prisma.submission.findMany({
       where: {
@@ -635,7 +682,8 @@ export class GradingService {
           ? ModuleGradeStatus.PASSED
           : ModuleGradeStatus.FAILED;
     } else {
-      finalScore = Math.round((acc / totalWeight) * 100) / 100;
+      finalScore =
+        totalWeight > 0 ? Math.round((acc / totalWeight) * 100) / 100 : 0;
       const allGraded = gradedCount === weighted.length;
       // Una vez concluido el módulo la nota ya es definitiva: las actividades
       // no calificadas cuentan como 0 y nunca debe volver a "En curso" por un
@@ -722,6 +770,7 @@ export class GradingService {
     moduleId: string,
     stage: RecoveryStage,
   ): Promise<string[]> {
+    await this.completeFinishedGrades({ moduleId });
     const module = await this.prisma.courseModule.findUnique({
       where: { id: moduleId },
       select: { course: { select: { passingScore: true } } },
@@ -774,6 +823,7 @@ export class GradingService {
    */
   async getModuleGradebook(teacherId: string, moduleId: string) {
     await this.ensureTeaches(teacherId, moduleId);
+    await this.completeFinishedGrades({ moduleId });
     const module = await this.prisma.courseModule.findUnique({
       where: { id: moduleId },
       select: {
@@ -862,7 +912,14 @@ export class GradingService {
             const s = subMap.get(subKey(st.id, c.id));
             return {
               activityId: c.id,
-              score: s && s.score !== null ? Number(s.score) : null,
+              score:
+                s && s.score !== null
+                  ? Number(s.score)
+                  : module.status === ModuleStatus.FINISHED &&
+                      c.isPublished &&
+                      !c.recoveryStage
+                    ? 0
+                    : null,
               status: s?.status ?? null,
             };
           }),

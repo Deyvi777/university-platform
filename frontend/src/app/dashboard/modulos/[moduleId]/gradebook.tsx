@@ -241,7 +241,7 @@ export function Gradebook({
           </h2>
           <p className="text-xs text-muted-foreground">
             {readOnly
-              ? "Módulo concluido: puedes agregar o corregir notas de actividades regulares, incluso sin entrega digital."
+              ? "Módulo concluido: las actividades sin nota cuentan como 0. Puedes agregar o corregir notas de actividades regulares, incluso sin entrega digital."
               : "Puedes agregar o corregir notas, incluso de actividades cerradas o realizadas presencialmente sin entrega digital."}
           </p>
           <p className="mt-1 text-xs text-muted-foreground">

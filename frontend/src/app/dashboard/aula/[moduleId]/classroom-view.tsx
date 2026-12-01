@@ -671,6 +671,7 @@ function GradesPanel({ module: learn }: { module: LearnModule }) {
             {activities.map((a) => {
               const sub = a.submission;
               const graded = sub?.status === "GRADED" && sub.score !== null;
+              const countsAsZero = learn.status === "FINISHED" && !a.recoveryStage;
               return (
                 <li key={a.id} className="rounded-xl border bg-card p-3">
                   <div className="flex items-start justify-between gap-2">
@@ -678,9 +679,9 @@ function GradesPanel({ module: learn }: { module: LearnModule }) {
                       {a.title}
                     </p>
                     <span className="shrink-0 font-heading text-sm font-bold tabular-nums">
-                      {graded ? (
+                      {graded || countsAsZero ? (
                         <>
-                          {sub!.score}
+                          {graded ? sub!.score : 0}
                           <span className="text-xs font-normal text-muted-foreground">
                             /{a.maxScore ?? 100}
                           </span>

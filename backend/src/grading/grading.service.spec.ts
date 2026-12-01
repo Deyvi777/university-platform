@@ -215,9 +215,15 @@ describe('GradingService.recomputeModuleGrade (regla de recuperación)', () => {
     passing?: number;
     moduleStatus?: ModuleStatus;
     includeWeightedSubmission?: boolean;
+    weight?: number;
   }) {
     const contents = [
-      { id: 'act', maxScore: 100, weight: 100, recoveryStage: null },
+      {
+        id: 'act',
+        maxScore: 100,
+        weight: opts.weight ?? 100,
+        recoveryStage: null,
+      },
     ] as {
       id: string;
       maxScore: number | null;
@@ -362,6 +368,157 @@ describe('GradingService.recomputeModuleGrade (regla de recuperación)', () => {
       }),
     ).toEqual({ score: 0, status: ModuleGradeStatus.FAILED });
   });
+
+  it('finaliza en cero también sin actividades ponderadas al concluir', async () => {
+    expect(
+      await finalGrade({
+        weightedScore: 0,
+        weight: 0,
+        includeWeightedSubmission: false,
+        moduleStatus: ModuleStatus.FINISHED,
+      }),
+    ).toEqual({ score: 0, status: ModuleGradeStatus.FAILED });
+  });
+});
+
+describe('GradingService.completeFinishedGrades', () => {
+  it('persiste cero para un inscrito sin notas históricas y lo habilita para recuperatorio', async () => {
+    let saved: {
+      studentId: string;
+      finalScore: Prisma.Decimal;
+      status: ModuleGradeStatus;
+    } | null = null;
+    const upsert = jest
+      .fn()
+      .mockImplementation(
+        ({ create }: { create: NonNullable<typeof saved> }) => {
+          saved = create;
+          return Promise.resolve(create);
+        },
+      );
+    const prisma = {
+      courseModule: {
+        findMany: jest.fn().mockImplementation(() =>
+          Promise.resolve([
+            {
+              id: 'module',
+              course: { enrollments: [{ studentId: 'student' }] },
+              grades: saved ? [saved] : [],
+            },
+          ]),
+        ),
+        findUnique: jest.fn().mockResolvedValue({
+          status: ModuleStatus.FINISHED,
+          course: { passingScore: new Prisma.Decimal(71) },
+          contents: [
+            {
+              id: 'activity',
+              maxScore: new Prisma.Decimal(100),
+              weight: new Prisma.Decimal(100),
+              recoveryStage: null,
+            },
+          ],
+        }),
+      },
+      submission: { findMany: jest.fn().mockResolvedValue([]) },
+      moduleGrade: {
+        upsert,
+        findMany: jest
+          .fn()
+          .mockImplementation(() =>
+            Promise.resolve(
+              saved?.status === ModuleGradeStatus.FAILED
+                ? [{ studentId: saved.studentId }]
+                : [],
+            ),
+          ),
+      },
+    };
+    const service = new GradingService(
+      prisma as unknown as PrismaService,
+      {} as NotificationsService,
+    );
+    await expect(
+      service.recoveryEligibleStudents('module', RecoveryStage.RECUPERATORIO),
+    ).resolves.toEqual(['student']);
+    expect(saved).toMatchObject({
+      finalScore: new Prisma.Decimal(0),
+      status: ModuleGradeStatus.FAILED,
+    });
+    await service.completeFinishedGrades({ moduleId: 'module' });
+    expect(upsert).toHaveBeenCalledTimes(1);
+  });
+
+  function build() {
+    const findMany = jest.fn().mockResolvedValue([
+      {
+        id: 'finished',
+        course: {
+          enrollments: ['missing', 'null-grade', 'graded'].map((studentId) => ({
+            studentId,
+          })),
+        },
+        grades: [
+          { studentId: 'null-grade', finalScore: null },
+          { studentId: 'graded', finalScore: new Prisma.Decimal(85) },
+        ],
+      },
+    ]);
+    const service = new GradingService(
+      { courseModule: { findMany } } as unknown as PrismaService,
+      {} as NotificationsService,
+    );
+    const recompute = jest
+      .spyOn(service, 'recomputeModuleGrade')
+      .mockResolvedValue(undefined);
+    return { service, findMany, recompute };
+  }
+
+  it('completa filas ausentes o sin nota de inscritos y conserva las ya calculadas', async () => {
+    const { service, findMany, recompute } = build();
+    await service.completeFinishedGrades({ moduleId: 'finished' });
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: 'finished',
+          status: ModuleStatus.FINISHED,
+        }) as unknown,
+      }),
+    );
+    expect(recompute.mock.calls).toEqual([
+      ['missing', 'finished', null],
+      ['null-grade', 'finished', null],
+    ]);
+  });
+
+  it('recalcula todos los inscritos al concluir explícitamente un módulo', async () => {
+    const { service, recompute } = build();
+    await service.completeFinishedGrades({ moduleId: 'finished' }, true);
+    expect(recompute).toHaveBeenCalledTimes(3);
+    expect(recompute).toHaveBeenCalledWith('graded', 'finished', null);
+  });
+
+  it('limita la normalización del estudiante a sus inscripciones', async () => {
+    const { service, findMany } = build();
+    await service.completeFinishedGrades({ studentId: 'student' });
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          course: { enrollments: { some: { studentId: 'student' } } },
+        }) as unknown,
+        select: expect.objectContaining({
+          course: {
+            select: {
+              enrollments: {
+                where: { studentId: 'student' },
+                select: { studentId: true },
+              },
+            },
+          },
+        }) as unknown,
+      }),
+    );
+  });
 });
 
 describe('GradingService.getModuleGradebook (estado de módulo concluido)', () => {
@@ -376,6 +533,7 @@ describe('GradingService.getModuleGradebook (estado de módulo concluido)', () =
     const prisma = {
       moduleTeacher: { findUnique: jest.fn().mockResolvedValue({ id: 'rel' }) },
       courseModule: {
+        findMany: jest.fn().mockResolvedValue([]),
         findUnique: jest.fn().mockResolvedValue({
           id: 'module',
           name: 'Módulo',
@@ -390,7 +548,24 @@ describe('GradingService.getModuleGradebook (estado de módulo concluido)', () =
               { student: student('reprobado') },
             ],
           },
-          contents: [],
+          contents: [
+            {
+              id: 'regular',
+              maxScore: new Prisma.Decimal(100),
+              weight: new Prisma.Decimal(100),
+              isPublished: true,
+              isOffline: false,
+              recoveryStage: null,
+            },
+            {
+              id: 'recovery',
+              maxScore: new Prisma.Decimal(100),
+              weight: new Prisma.Decimal(0),
+              isPublished: true,
+              isOffline: false,
+              recoveryStage: RecoveryStage.RECUPERATORIO,
+            },
+          ],
           grades: [
             {
               studentId: 'aprobado',
@@ -417,6 +592,10 @@ describe('GradingService.getModuleGradebook (estado de módulo concluido)', () =
       ModuleGradeStatus.PASSED,
       ModuleGradeStatus.FAILED,
     ]);
+    expect(result.students[0].grades.map((g) => g.score)).toEqual([0, null]);
+    expect(result.students[0].grades.every((g) => g.status === null)).toBe(
+      true,
+    );
   });
 });
 

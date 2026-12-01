@@ -6,7 +6,6 @@ import {
 } from '@nestjs/common';
 import {
   ContentKind,
-  ModuleGradeStatus,
   ModuleStatus,
   NotificationType,
   Prisma,
@@ -15,6 +14,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { StorageService } from '../storage/storage.service';
+import { GradingService } from '../grading/grading.service';
 import { slugify } from '../common/utils/slugify';
 import {
   AddEnrollmentsDto,
@@ -48,6 +48,7 @@ export class CoursesService {
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
     private readonly storage: StorageService,
+    private readonly grading: GradingService,
   ) {}
 
   findAllAdmin() {
@@ -193,6 +194,7 @@ export class CoursesService {
    * resumen por curso (promedio de módulos calificados, módulos aprobados).
    */
   async getKardex(studentId: string) {
+    await this.grading.completeFinishedGrades({ studentId });
     const courses = await this.prisma.course.findMany({
       where: {
         enrollments: { some: { studentId } },
@@ -278,6 +280,7 @@ export class CoursesService {
    * módulos en borrador.
    */
   async getStudentGradeDetail(studentId: string) {
+    await this.grading.completeFinishedGrades({ studentId });
     const courses = await this.prisma.course.findMany({
       where: {
         enrollments: { some: { studentId } },
@@ -308,6 +311,8 @@ export class CoursesService {
                 maxScore: true,
                 weight: true,
                 isOffline: true,
+                isPublished: true,
+                recoveryStage: true,
                 submissions: {
                   where: { studentId },
                   select: { score: true, status: true },
@@ -345,7 +350,14 @@ export class CoursesService {
               maxScore: a.maxScore !== null ? Number(a.maxScore) : null,
               weight: a.weight !== null ? Number(a.weight) : null,
               isOffline: a.isOffline,
-              score: sub && sub.score !== null ? Number(sub.score) : null,
+              score:
+                sub && sub.score !== null
+                  ? Number(sub.score)
+                  : m.status === ModuleStatus.FINISHED &&
+                      a.isPublished &&
+                      !a.recoveryStage
+                    ? 0
+                    : null,
               submissionStatus: sub?.status ?? null,
             };
           }),
@@ -371,6 +383,9 @@ export class CoursesService {
   async findOneForUser(userId: string, role: Role, courseId: string) {
     if (role !== Role.PROFESSOR && role !== Role.STUDENT) {
       throw new NotFoundException('Curso no encontrado');
+    }
+    if (role === Role.STUDENT) {
+      await this.grading.completeFinishedGrades({ studentId: userId });
     }
 
     const course = await this.prisma.course.findUnique({
@@ -816,47 +831,9 @@ export class CoursesService {
     // a Aprobado/Reprobado según el mínimo del curso. Esto habilita el examen
     // de recuperación para los reprobados (que si no quedarían IN_PROGRESS).
     if (dto.status === ModuleStatus.FINISHED) {
-      await this.finalizeModuleGrades(moduleId);
+      await this.grading.completeFinishedGrades({ moduleId }, true);
     }
     return this.findOneAdmin(courseId);
-  }
-
-  /**
-   * Finaliza las notas de un módulo concluido: cada `ModuleGrade` con nota
-   * calculada que seguía `IN_PROGRESS` pasa a `PASSED`/`FAILED` según el
-   * `passingScore` del curso (las actividades sin calificar ya cuentan como 0
-   * en `finalScore`). No toca filas sin `finalScore` (nunca se calificó nada).
-   */
-  private async finalizeModuleGrades(moduleId: string) {
-    const module = await this.prisma.courseModule.findUnique({
-      where: { id: moduleId },
-      select: { course: { select: { passingScore: true } } },
-    });
-    if (!module) return;
-    const passing = Number(module.course.passingScore);
-    const grades = await this.prisma.moduleGrade.findMany({
-      where: {
-        moduleId,
-        status: ModuleGradeStatus.IN_PROGRESS,
-        finalScore: { not: null },
-      },
-      select: { id: true, finalScore: true },
-    });
-    if (grades.length === 0) return;
-    await this.prisma.$transaction(
-      grades.map((g) =>
-        this.prisma.moduleGrade.update({
-          where: { id: g.id },
-          data: {
-            status:
-              Number(g.finalScore) >= passing
-                ? ModuleGradeStatus.PASSED
-                : ModuleGradeStatus.FAILED,
-            gradedAt: new Date(),
-          },
-        }),
-      ),
-    );
   }
 
   // ---- Inscripción de estudiantes (a nivel de programa/curso) ----
