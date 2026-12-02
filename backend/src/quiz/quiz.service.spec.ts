@@ -1,9 +1,15 @@
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+} from '@nestjs/common';
 import {
   ActivityType,
   ContentKind,
   ModuleStatus,
   Prisma,
+  QuestionType,
+  QuizAttemptStatus,
   RecoveryStage,
   Role,
 } from '@prisma/client';
@@ -12,6 +18,110 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import { QuizService } from './quiz.service';
+
+describe('QuizService.gradeEssays (pregunta de archivo)', () => {
+  function build() {
+    let awarded: Prisma.Decimal | null = null;
+    const updateMany = jest
+      .fn()
+      .mockImplementation(
+        ({ data }: { data: { pointsAwarded: Prisma.Decimal } }) => {
+          awarded = data.pointsAwarded;
+          return Promise.resolve({ count: 1 });
+        },
+      );
+    const updateAttempt = jest.fn().mockResolvedValue({});
+    const applyQuizResult = jest.fn().mockResolvedValue(undefined);
+    const prisma = {
+      quizAttempt: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'attempt',
+          contentId: 'activity-1',
+          studentId: 'student-1',
+          status: QuizAttemptStatus.SUBMITTED,
+        }),
+        update: updateAttempt,
+      },
+      moduleContent: { findUnique: jest.fn().mockResolvedValue(quizContent()) },
+      moduleTeacher: {
+        findUnique: jest.fn().mockResolvedValue({ id: 'assigned' }),
+      },
+      question: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'question',
+            type: QuestionType.FILE,
+            points: new Prisma.Decimal(1),
+          },
+        ]),
+      },
+      quizAnswer: {
+        updateMany,
+        findMany: jest
+          .fn()
+          .mockImplementation(() =>
+            Promise.resolve([{ pointsAwarded: awarded }]),
+          ),
+      },
+      $transaction: jest.fn(
+        (
+          fn: (tx: {
+            quizAnswer: { updateMany: typeof updateMany };
+          }) => Promise<void>,
+        ) => fn({ quizAnswer: { updateMany } }),
+      ),
+    };
+    const service = new QuizService(
+      prisma as unknown as PrismaService,
+      { applyQuizResult } as unknown as GradingService,
+      {
+        createMany: jest.fn().mockResolvedValue([]),
+      } as unknown as NotificationsService,
+      {} as StorageService,
+    );
+    return { service, updateMany, updateAttempt, applyQuizResult };
+  }
+
+  it('guarda 0.8 de 1 punto como nota final de 80 sobre 100', async () => {
+    const { service, updateMany, updateAttempt, applyQuizResult } = build();
+    await expect(
+      service.gradeEssays({ id: 'teacher', role: Role.PROFESSOR }, 'attempt', {
+        grades: [{ questionId: 'question', points: 0.8 }],
+      }),
+    ).resolves.toMatchObject({ score: 80 });
+    expect(updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          pointsAwarded: new Prisma.Decimal(0.8),
+        }) as unknown,
+      }),
+    );
+    expect(updateAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          totalScore: new Prisma.Decimal(80),
+        }) as unknown,
+      }),
+    );
+    expect(applyQuizResult).toHaveBeenCalledWith(
+      'activity-1',
+      'student-1',
+      'module-1',
+      expect.objectContaining({ score: 80 }),
+    );
+  });
+
+  it('rechaza 80 puntos para una pregunta sobre 1 sin alterar el intento', async () => {
+    const { service, updateMany, updateAttempt } = build();
+    await expect(
+      service.gradeEssays({ id: 'teacher', role: Role.PROFESSOR }, 'attempt', {
+        grades: [{ questionId: 'question', points: 80 }],
+      }),
+    ).rejects.toThrow(BadRequestException);
+    expect(updateMany).not.toHaveBeenCalled();
+    expect(updateAttempt).not.toHaveBeenCalled();
+  });
+});
 
 function quizContent(opts?: {
   moduleStatus?: ModuleStatus;

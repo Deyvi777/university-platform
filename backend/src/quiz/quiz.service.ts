@@ -1224,11 +1224,22 @@ export class QuizService {
     );
     const gradeOf = new Map(dto.grades.map((g) => [g.questionId, g.points]));
 
-    // Aplica los puntos de cada respuesta manual (acotados al máximo).
+    // Un puntaje superior al máximo es un error de entrada: no convertirlo
+    // silenciosamente en nota perfecta.
+    for (const [qid, maxPts] of manualPoints) {
+      const pts = gradeOf.get(qid);
+      if (pts !== undefined && pts > maxPts) {
+        throw new BadRequestException(
+          `El puntaje de la pregunta no puede superar ${maxPts}`,
+        );
+      }
+    }
+
+    // Aplica los puntos de cada respuesta manual.
     await this.prisma.$transaction(async (tx) => {
       for (const [qid, maxPts] of manualPoints) {
         if (!gradeOf.has(qid)) continue;
-        const pts = Math.min(Math.max(gradeOf.get(qid)!, 0), maxPts);
+        const pts = gradeOf.get(qid)!;
         await tx.quizAnswer.updateMany({
           where: { attemptId, questionId: qid },
           data: {

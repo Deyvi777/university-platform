@@ -515,6 +515,8 @@ Intento de un estudiante en un cuestionario/examen.
 
 Índices: `@@unique([contentId, studentId, attemptNumber])`, `@@index([studentId])`.
 
+La corrección manual de respuestas `ESSAY`/`FILE` se introduce en la interfaz como nota sobre 100 por pregunta; `QuizAnswer.pointsAwarded` persiste los puntos proporcionales reales de `Question.points`. `gradeEssays` rechaza valores mayores al máximo de la pregunta, sin transformarlos en puntaje completo.
+
 ### `QuizAnswer` → tabla `quiz_answers`
 
 Respuesta de un estudiante a una pregunta dentro de un intento. Además de `selectedOptionIds` (choice), `boolValue` (V/F) y `textValue` (corta/ensayo), una respuesta `FILE` guarda `fileUrl` (ruta `/files/submissions/...`), `fileName` y `fileSize`. `isCorrect`/`pointsAwarded` quedan `null` en `ESSAY`/`FILE` hasta la corrección manual. Índices: `@@unique([attemptId, questionId])`, `@@index([questionId])`.

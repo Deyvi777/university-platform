@@ -327,6 +327,13 @@ function QuestionBuilder({ activityId }: { activityId: string }) {
   }
 
   const currentItems = items;
+  const assignedCents = items.reduce((sum, question) => {
+    const points = Number(question.points);
+    return sum + (Number.isFinite(points) && points > 0 ? Math.round(points * 100) : 0);
+  }, 0);
+  const remaining = (Math.round(data.activity.maxScore * 100) - assignedCents) / 100;
+  const difference = Math.abs(remaining);
+  const units = difference === 1 ? "punto" : "puntos";
 
   function update(key: string, patch: Partial<EditQuestion>) {
     replaceItems(
@@ -489,6 +496,27 @@ function QuestionBuilder({ activityId }: { activityId: string }) {
         </ol>
       </fieldset>
 
+      {!locked && (
+        <p
+          role="status"
+          aria-atomic="true"
+          className={cn(
+            "rounded-xl border px-4 py-3 text-sm tabular-nums",
+            remaining === 0
+              ? "border-border bg-muted/30 text-foreground"
+              : "border-amber-300/60 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300",
+          )}
+        >
+          <strong>
+            {remaining > 0
+              ? `${difference === 1 ? "Falta" : "Faltan"} ${difference} ${units} por asignar.`
+              : remaining < 0
+                ? `El puntaje supera el máximo por ${difference} ${units}.`
+                : "Puntaje completo."}
+          </strong>{" "}
+          Puntaje asignado: {assignedCents / 100} de {data.activity.maxScore}.
+        </p>
+      )}
       {!locked && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -716,10 +744,20 @@ function AttemptRow({
         (q) => q.type === "ESSAY" || q.type === "FILE",
       );
       const payload = {
-        grades: manualQuestions.map((q) => ({
-          questionId: q.id,
-          points: Number(grades[q.id] ?? q.answer?.pointsAwarded ?? 0) || 0,
-        })),
+        grades: manualQuestions.map((q, index) => {
+          const existing = q.answer?.pointsAwarded ?? 0;
+          const raw = grades[q.id];
+          const percentage = raw === undefined
+            ? (q.points > 0 ? (existing / q.points) * 100 : 0)
+            : Number(raw);
+          if (raw === "" || !Number.isFinite(percentage) || percentage < 0 || percentage > 100) {
+            throw new Error(`La nota de la pregunta ${index + 1} debe estar entre 0 y 100`);
+          }
+          return {
+            questionId: q.id,
+            points: Math.round((percentage / 100) * q.points * 100) / 100,
+          };
+        }),
       };
       const res = await fetch(
         `/api/me/quiz/attempts/${attemptId}/grade-essays`,
@@ -890,19 +928,25 @@ function AttemptRow({
                       )}
                       <div className="mt-2 flex items-center gap-2">
                         <span className="text-xs text-muted-foreground">
-                          Puntaje
+                          Nota
                         </span>
                         <Input
                           type="number"
                           min={0}
-                          max={q.points}
+                          max={100}
+                          step="0.01"
+                          aria-label={`Nota sobre 100 de la pregunta ${i + 1}`}
                           // Controlado (no defaultValue): el modal carga las
                           // respuestas async, y un defaultValue que cambia tras
                           // montarse dispara el warning de Base UI (uncontrolled
                           // → controlled). El valor inicial es el puntaje ya
                           // asignado; luego lo gobierna `grades`.
                           value={
-                            grades[q.id] ?? String(q.answer?.pointsAwarded ?? 0)
+                            grades[q.id] ?? String(
+                              q.points > 0
+                                ? Math.round(((q.answer?.pointsAwarded ?? 0) / q.points) * 10000) / 100
+                                : 0,
+                            )
                           }
                           onChange={(e) =>
                             setGrades((prev) => ({
@@ -913,9 +957,12 @@ function AttemptRow({
                           className="h-8 w-24"
                         />
                         <span className="text-xs text-muted-foreground">
-                          / {q.points}
+                          / 100
                         </span>
                       </div>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        Equivale a {q.points} {q.points === 1 ? "punto" : "puntos"} de esta pregunta.
+                      </p>
                     </div>
                   ) : (
                     <p
